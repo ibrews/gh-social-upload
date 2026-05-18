@@ -1,0 +1,44 @@
+{
+  "name": "gh-social-upload",
+  "version": "0.1.0",
+  "description": "Upload an arbitrary PNG/JPG as a GitHub repository's Social preview image. The 'OG card upload' GitHub never gave you an API for.",
+  "bin": {
+    "gh-social-upload": "gh-social-upload"
+  },
+  "main": "gh-social-upload",
+  "scripts": {
+    "postinstall": "node -e \"console.log('Run: npx playwright install chromium')\"",
+    "test": "node gh-social-upload --help"
+  },
+  "keywords": [
+    "github",
+    "social-preview",
+    "open-graph",
+    "og-image",
+    "playwright",
+    "gh-extension",
+    "cli",
+    "automation"
+  ],
+  "author": "Alex Coulombe (https://github.com/ibrews)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ibrews/gh-social-upload.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ibrews/gh-social-upload/issues"
+  },
+  "homepage": "https://github.com/ibrews/gh-social-upload#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "gh-social-upload",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "playwright": "^1.58.2"
+  }
+}

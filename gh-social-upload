@@ -1,0 +1,398 @@
+#!/usr/bin/env node
+/**
+ * gh-social-upload
+ *
+ * Upload an arbitrary image as a GitHub repository's "Social preview"
+ * (the OpenGraph card shown when the repo URL is shared). GitHub has
+ * no public API for this, so we drive the web UI via Playwright using
+ * a saved browser session.
+ *
+ * Derived from AnswerDotAI/gh-social-preview (ISC, Jeremy Howard).
+ * That tool generates a README screenshot and uploads it; this tool
+ * strips the screenshot step and accepts an arbitrary --image path so
+ * you can ship your own designed card.
+ *
+ * Usage:
+ *   gh-social-upload init-auth                              # one-time browser login
+ *   gh-social-upload --repo OWNER/NAME --image card.png    # upload
+ *   gh-social-upload --image card.png                      # auto-detects repo from cwd
+ *
+ * Storage state: $XDG_STATE_HOME/gh-social-upload/auth/github.json
+ *                (defaults to ~/.local/state/gh-social-upload/auth/github.json)
+ */
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execSync } = require("child_process");
+
+let chromium;
+try {
+  ({ chromium } = require("playwright"));
+} catch (err) {
+  console.error(
+    "Playwright is not installed.\n" +
+    "Install it once (from this script's directory):\n" +
+    `  cd ${__dirname} && npm install && npx playwright install chromium\n`
+  );
+  process.exit(1);
+}
+
+// ─── argv parsing ──────────────────────────────────────────────────────────
+
+function parseArgs(argv) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        out[key] = true;
+      } else {
+        out[key] = next;
+        i++;
+      }
+    } else {
+      out._.push(a);
+    }
+  }
+  return out;
+}
+
+function toBool(v, defVal) {
+  if (v === undefined) return defVal;
+  if (typeof v === "boolean") return v;
+  const s = String(v).toLowerCase().trim();
+  if (["1", "true", "yes", "y", "on"].includes(s)) return true;
+  if (["0", "false", "no", "n", "off"].includes(s)) return false;
+  return defVal;
+}
+
+// ─── paths ─────────────────────────────────────────────────────────────────
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function defaultXdgStateHome() {
+  const configured = String(process.env.XDG_STATE_HOME || "").trim();
+  if (configured) return path.resolve(configured);
+  return path.join(os.homedir(), ".local", "state");
+}
+
+function storageStateStem(baseUrl) {
+  const host = new URL(baseUrl).hostname.toLowerCase();
+  return host === "github.com" ? "github" : host.replace(/[^A-Za-z0-9_.-]/g, "_");
+}
+
+function defaultStorageStatePath(baseUrl) {
+  return path.join(
+    defaultXdgStateHome(),
+    "gh-social-upload",
+    "auth",
+    `${storageStateStem(baseUrl)}.json`
+  );
+}
+
+function resolveStorageStatePath(baseUrl, inputPath) {
+  if (inputPath) return path.resolve(String(inputPath));
+  return defaultStorageStatePath(baseUrl);
+}
+
+function normalizeBaseUrl(baseUrl) {
+  const u = baseUrl ? String(baseUrl).trim() : "https://github.com";
+  return u.endsWith("/") ? u.slice(0, -1) : u;
+}
+
+// ─── repo resolution ───────────────────────────────────────────────────────
+
+function normalizeRepo(repoOrUrl) {
+  const s = String(repoOrUrl || "").trim();
+  if (!s) throw new Error("Missing --repo (expected owner/repo or a GitHub repo URL).");
+  if (s.includes("://")) {
+    const u = new URL(s);
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) throw new Error(`Invalid repo URL: ${s}`);
+    return `${parts[0]}/${parts[1]}`;
+  }
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(s)) return s;
+  throw new Error(`Invalid --repo "${s}". Expected "owner/repo" or a GitHub repo URL.`);
+}
+
+function repoFromCwd() {
+  try {
+    const out = execSync("gh repo view --json nameWithOwner -q .nameWithOwner", {
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+      .toString()
+      .trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+// ─── flows ─────────────────────────────────────────────────────────────────
+
+async function initAuth({ baseUrl, storageStatePath }) {
+  ensureDir(path.dirname(storageStatePath));
+
+  const browser = await chromium.launch({ headless: false });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const page = await context.newPage();
+
+  console.log(`Opening ${baseUrl}/login ...`);
+  await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+  console.log(
+    "\nLog into GitHub in the opened browser (2FA included).\n" +
+    "Session will be saved automatically once you're authenticated.\n"
+  );
+
+  page.setDefaultTimeout(0);
+  page.setDefaultNavigationTimeout(0);
+  await page.waitForFunction(
+    () => {
+      const loginMeta = document.querySelector('meta[name="user-login"]')?.content?.trim();
+      if (loginMeta) return true;
+      const userMenu =
+        document.querySelector('summary[aria-label="View profile and more"]') ||
+        document.querySelector('summary[aria-label="Open user account menu"]') ||
+        document.querySelector('button[data-login]');
+      return !!userMenu;
+    },
+    null,
+    { timeout: 0, polling: 500 }
+  );
+
+  const username = await page.evaluate(
+    () => document.querySelector('meta[name="user-login"]')?.content?.trim() || ""
+  );
+
+  await context.storageState({ path: storageStatePath });
+  await browser.close();
+
+  console.log(`\nSaved session for @${username} → ${storageStatePath}`);
+}
+
+async function uploadSocialPreview({ baseUrl, repo, imagePath, storageStatePath, headless }) {
+  if (!fs.existsSync(storageStatePath)) {
+    throw new Error(
+      `No saved session at ${storageStatePath}\n` +
+      `Run: gh-social-upload init-auth`
+    );
+  }
+  if (!fs.existsSync(imagePath)) {
+    throw new Error(`Image file not found: ${imagePath}`);
+  }
+  const stat = fs.statSync(imagePath);
+  if (stat.size > 1_000_000) {
+    console.warn(
+      `Warning: image is ${(stat.size / 1024).toFixed(0)} KB. ` +
+      `GitHub rejects social previews over 1 MB.`
+    );
+  }
+
+  const browser = await chromium.launch({ headless });
+  const context = await browser.newContext({
+    storageState: storageStatePath,
+    viewport: { width: 1280, height: 720 },
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+
+  const settingsUrl = `${baseUrl}/${repo}/settings`;
+  console.log(`Opening ${settingsUrl}`);
+  await page.goto(settingsUrl, { waitUntil: "domcontentloaded" });
+
+  if (page.url().includes("/login")) {
+    await browser.close();
+    throw new Error("Session expired (redirected to login). Re-run: gh-social-upload init-auth");
+  }
+
+  const socialHeading = page.locator("xpath=//h2[normalize-space()='Social preview']").first();
+  const editButton = page.locator("#edit-social-preview-button");
+  const socialEditButton = page.locator(
+    "xpath=(//h2[normalize-space()='Social preview']/following::*[(self::button or self::summary) and normalize-space(.)='Edit'][1])"
+  );
+  const fileInput = page.locator("input#repo-image-file-input");
+  const uploadMenuItem = page.getByText(/upload an image/i).first();
+  const imageIdInput = page.locator("input.js-repository-image-id");
+  const imageContainer = page.locator(".js-repository-image-container");
+
+  console.log("Locating Social preview section...");
+  await socialHeading.waitFor({ state: "attached", timeout: 60_000 });
+  await socialHeading.scrollIntoViewIfNeeded().catch(() => {});
+
+  let prevId = "";
+  if (await imageIdInput.count()) {
+    prevId = (await imageIdInput.first().inputValue().catch(() => "")).trim();
+  }
+  const mode = prevId ? "replace" : "add";
+  console.log(`Mode: ${mode}`);
+
+  if (await editButton.count()) {
+    await editButton.first().click({ force: true }).catch(() => {});
+  } else if (await socialEditButton.count()) {
+    await socialEditButton.first().click({ force: true }).catch(() => {});
+  }
+
+  await Promise.any([
+    fileInput.first().waitFor({ state: "attached", timeout: 30_000 }),
+    uploadMenuItem.waitFor({ state: "visible", timeout: 30_000 }),
+  ]);
+
+  console.log(`Uploading ${imagePath}`);
+
+  const uploadResponsePromise = page
+    .waitForResponse(
+      (resp) => {
+        const u = resp.url();
+        const ok = resp.status() >= 200 && resp.status() < 300;
+        if (!ok) return false;
+        return (
+          u.includes("/upload/repository-images/") ||
+          u.includes("/upload/policies/repository-images")
+        );
+      },
+      { timeout: 30_000 }
+    )
+    .then((resp) => `${resp.status()} ${resp.url()}`)
+    .catch(() => "");
+
+  if (await fileInput.count()) {
+    await fileInput.first().setInputFiles(imagePath);
+  } else {
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      uploadMenuItem.click({ force: true }),
+    ]);
+    await chooser.setFiles(imagePath);
+  }
+
+  const uploadResponseUrl = await uploadResponsePromise;
+  const sawUploadResponse = !!uploadResponseUrl;
+  if (sawUploadResponse) {
+    console.log(`Upload request: ${uploadResponseUrl}`);
+  }
+
+  let idChanged = false;
+  if (!sawUploadResponse) {
+    try {
+      await page.waitForFunction(
+        ({ prevId }) => {
+          const input = document.querySelector("input.js-repository-image-id");
+          if (!input) return false;
+          const v = (input.value || "").trim();
+          if (!v) return false;
+          if (!prevId) return true;
+          return v !== prevId;
+        },
+        { prevId },
+        { timeout: 20_000 }
+      );
+      idChanged = true;
+    } catch {}
+  }
+
+  await page
+    .waitForFunction(
+      () => {
+        const input = document.querySelector("input.js-repository-image-id");
+        return !!((input?.value || "").trim());
+      },
+      { timeout: 20_000 }
+    )
+    .catch(() => {});
+
+  if (await imageContainer.count()) {
+    await page
+      .waitForFunction(
+        () => {
+          const el = document.querySelector(".js-repository-image-container");
+          return el && el.hidden === false;
+        },
+        { timeout: 30_000 }
+      )
+      .catch(() => {});
+  }
+
+  const newId = await imageIdInput.first().inputValue().catch(() => "");
+  if (!String(newId).trim()) {
+    await browser.close();
+    throw new Error("Upload did not produce a social preview image id.");
+  }
+  if (!idChanged && prevId && String(newId).trim() === prevId) {
+    console.warn("Upload finished but image id is unchanged (same content?).");
+  }
+
+  console.log(`Done. New image id: ${String(newId).trim()}`);
+  console.log(`See: ${settingsUrl}`);
+  await browser.close();
+}
+
+// ─── help + main ───────────────────────────────────────────────────────────
+
+function printHelp() {
+  console.log(
+    [
+      "Upload a custom image as a GitHub repo's Social preview.",
+      "",
+      "Usage:",
+      "  gh-social-upload init-auth                       One-time browser login (saves session)",
+      "  gh-social-upload --image card.png                Upload to the repo of the cwd",
+      "  gh-social-upload --repo OWNER/NAME --image card.png",
+      "",
+      "Options:",
+      "  --repo OWNER/NAME       Target repo. Defaults to `gh repo view` in cwd.",
+      "  --image PATH            Path to PNG/JPG/GIF (under 1 MB).",
+      "  --base-url URL          GitHub host (default: https://github.com).",
+      "  --storage-state PATH    Override session-state path.",
+      "  --headless true|false   Default: true (init-auth always false).",
+      "  -h, --help              Show this help.",
+    ].join("\n")
+  );
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const cmd = args._[0];
+
+  if (["-h", "--help", "help"].includes(cmd) || (args.help && !cmd)) {
+    printHelp();
+    return;
+  }
+
+  const baseUrl = normalizeBaseUrl(args["base-url"] || "https://github.com");
+  const storageStatePath = resolveStorageStatePath(baseUrl, args["storage-state"]);
+
+  if (cmd === "init-auth") {
+    await initAuth({ baseUrl, storageStatePath });
+    return;
+  }
+  if (cmd) throw new Error(`Unknown command: ${cmd}`);
+
+  if (!args.image) {
+    console.error("Error: --image PATH is required.\n");
+    printHelp();
+    process.exit(1);
+  }
+  const imagePath = path.resolve(String(args.image));
+
+  let repo = args.repo ? normalizeRepo(args.repo) : repoFromCwd();
+  if (!repo) {
+    throw new Error(
+      "No --repo given and could not auto-detect from cwd.\n" +
+      "Pass --repo OWNER/NAME or run inside a repo working tree with a GitHub remote."
+    );
+  }
+  repo = normalizeRepo(repo);
+
+  const headless = toBool(args.headless, true);
+  await uploadSocialPreview({ baseUrl, repo, imagePath, storageStatePath, headless });
+}
+
+main().catch((err) => {
+  console.error(`\nError: ${err?.message || err}\n`);
+  process.exitCode = 1;
+});

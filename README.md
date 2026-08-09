@@ -97,10 +97,6 @@ No GitHub PAT is needed — auth is via the same browser session you already tru
 - **You must have admin rights on the target repo.**
 - **Session expires periodically.** Re-run `init-auth` when you see a login redirect.
 
-## Credits
-
-The Playwright upload flow — selectors, network-signal detection, add-vs-replace mode handling — was adapted from [AnswerDotAI/gh-social-preview](https://github.com/AnswerDotAI/gh-social-preview) (ISC, Jeremy Howard). That tool generates a README screenshot and uploads it; this tool drops the screenshot step and accepts an arbitrary `--image` path so you can ship your own designed card.
-
 ## License
 
 [MIT](LICENSE). See `LICENSE` for the AnswerDotAI attribution notice.
@@ -108,3 +104,7 @@ The Playwright upload flow — selectors, network-signal detection, add-vs-repla
 ## Support
 
 If you like seeing this kind of thing get built and shared, [donations are always welcome](https://www.alexcoulombepresents.com/support) — they buy hardware, render time, and the freedom to keep giving most of this away.
+
+## Credits
+
+The Playwright upload flow — selectors, network-signal detection, add-vs-replace mode handling — was adapted from [AnswerDotAI/gh-social-preview](https://github.com/AnswerDotAI/gh-social-preview) (ISC, Jeremy Howard). That tool generates a README screenshot and uploads it; this tool drops the screenshot step and accepts an arbitrary `--image` path so you can ship your own designed card.
